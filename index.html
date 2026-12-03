@@ -691,9 +691,11 @@
     apiKey: '',
     apiSecret: '',
     alpacaFeed: 'iex',
-    raw1m: {},     // sym -> array of 1m bars
-    computed: {},  // sym -> { bars, ha }
-    viewState: {}, // sym -> { viewCount, viewOffset, hoverIdx }
+    raw1m: {},        // sym -> array of 1m bars
+    isLiveSeeded: {}, // sym -> boolean (true once cleared & seeded from Alpaca)
+    prevClose: {},    // sym -> previous daily close from Alpaca prevDailyBar.c
+    computed: {},     // sym -> { bars, ha }
+    viewState: {},    // sym -> { viewCount, viewOffset, hoverIdx }
     tiles: {},     // slot index 0..7 -> DOM refs
     audioCtx: null,
     lastAlertKey: ''
@@ -752,6 +754,29 @@
     const h = Math.floor(minOfDay / 60);
     const m = minOfDay % 60;
     return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
+  }
+
+  function isoToETBarMeta(isoStr) {
+    const dt = new Date(isoStr);
+    // Convert UTC to America/New_York
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }).formatToParts(dt);
+    const get = t => parts.find(p => p.type === t)?.value || '';
+    const hr = parseInt(get('hour'), 10) % 24;
+    const mn = parseInt(get('minute'), 10);
+    const minOfDay = hr * 60 + mn;
+    return {
+      day: `${get('month')} ${get('day')}`,
+      min: minOfDay,
+      timeLabel: formatMinET(minOfDay),
+      session: getSessionForMinute(minOfDay)
+    };
   }
 
   function generateTicker1m(sym) {
@@ -1132,7 +1157,8 @@
     if (clean === prevSym) return;
     state.tickers[slot] = clean;
     if (!state.raw1m[clean]) {
-      state.raw1m[clean] = generateTicker1m(clean);
+      state.raw1m[clean] = (state.provider === 'alpaca' && state.apiKey && state.apiSecret) ? [] : generateTicker1m(clean);
+      state.isLiveSeeded[clean] = false;
       getView(clean);
     }
     if (state.activeSym === prevSym) state.activeSym = clean;
@@ -1218,8 +1244,9 @@
     if (!raw || raw.length === 0) return;
     const last = raw[raw.length - 1];
     const prevReg = raw.find(b => b.day === 'Dec 1' && b.min === 959) || raw[0];
-    const diff = last.close - prevReg.close;
-    const pct = (diff / prevReg.close) * 100;
+    const refClose = state.prevClose[state.activeSym] || prevReg.close || last.open;
+    const diff = last.close - refClose;
+    const pct = refClose ? (diff / refClose) * 100 : 0;
 
     document.getElementById('heroSym').textContent = state.activeSym;
     document.getElementById('heroPrice').textContent = '$' + last.close.toFixed(2);
@@ -1241,7 +1268,8 @@
 
     const last = raw[raw.length - 1];
     const prev = raw.find(b => b.day === 'Dec 1' && b.min === 959) || raw[0];
-    const pct = ((last.close - prev.close) / prev.close) * 100;
+    const refClose = state.prevClose[sym] || prev.close || last.open;
+    const pct = refClose ? ((last.close - refClose) / refClose) * 100 : 0;
 
     if (document.activeElement !== refs.symEl) refs.symEl.value = sym;
     refs.pxEl.textContent = '$' + last.close.toFixed(2);
@@ -1336,11 +1364,11 @@
     const priceH = Math.max(30, H - padBottom - padTop - volH - (state.showVolume ? 6 : 0));
 
     const total = bars.length;
-    const count = Math.min(total, Math.max(20, vs.viewCount));
+    const count = Math.min(total, Math.max(1, vs.viewCount));
     const endIdx = Math.max(count, total - vs.viewOffset);
     const startIdx = Math.max(0, endIdx - count);
-    const visibleCount = endIdx - startIdx;
-    const barW = plotW / visibleCount;
+    const visibleCount = Math.max(1, endIdx - startIdx);
+    const barW = plotW / Math.max(visibleCount, 12);
 
     let minP = Infinity, maxP = -Infinity, maxVol = 1;
     for (let i = startIdx; i < endIdx; i++) {
@@ -1553,10 +1581,12 @@
     ctx.restore();
   }
 
-  // Live 1-Second Tick Simulation Engine
+  // Live 1-Second Tick Simulation Engine (only runs for simulated tickers)
   setInterval(() => {
     if (!state.streaming) return;
+    if (state.provider !== 'sim' && state.apiKey) return;
     for (const sym of state.tickers) {
+      if (state.isLiveSeeded[sym]) continue;
       const raw = state.raw1m[sym];
       if (!raw || raw.length === 0) continue;
       const last = raw[raw.length - 1];
@@ -1612,27 +1642,102 @@
         if (!state.apiSecret) return;
         const uniqueSyms = Array.from(new Set(state.tickers)).join(',');
         const feed = state.alpacaFeed || 'iex';
-        const res = await fetch(`https://data.alpaca.markets/v2/stocks/snapshots?symbols=${encodeURIComponent(uniqueSyms)}&feed=${encodeURIComponent(feed)}`, {
-          headers: {
-            'APCA-API-KEY-ID': state.apiKey,
-            'APCA-API-SECRET-KEY': state.apiSecret
-          }
-        });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const data = await res.json();
+        const headers = {
+          'APCA-API-KEY-ID': state.apiKey,
+          'APCA-API-SECRET-KEY': state.apiSecret
+        };
+
+        // Fetch snapshots and recent 1m historical bars (last 48h to cover pre/regular/post)
+        const startIso = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+        const [snapRes, barsRes] = await Promise.all([
+          fetch(`https://data.alpaca.markets/v2/stocks/snapshots?symbols=${encodeURIComponent(uniqueSyms)}&feed=${encodeURIComponent(feed)}`, { headers }),
+          fetch(`https://data.alpaca.markets/v2/stocks/bars?symbols=${encodeURIComponent(uniqueSyms)}&timeframe=1Min&start=${encodeURIComponent(startIso)}&limit=10000&feed=${encodeURIComponent(feed)}`, { headers })
+        ]);
+        if (!snapRes.ok) throw new Error('Snapshots HTTP ' + snapRes.status);
+        const snapData = await snapRes.json();
+        const barsData = barsRes.ok ? await barsRes.json() : { bars: {} };
+
         let updated = false;
         for (const sym of state.tickers) {
-          const snap = data && data[sym];
-          const px = snap?.latestTrade?.p ?? snap?.minuteBar?.c ?? snap?.dailyBar?.c;
-          if (typeof px === 'number' && px > 0) {
-            const raw = state.raw1m[sym];
-            const last = raw[raw.length - 1];
-            last.close = +px.toFixed(2);
-            last.high = Math.max(last.high, last.close);
-            last.low = Math.min(last.low, last.close);
+          const snap = snapData && snapData[sym];
+          const hist = barsData?.bars?.[sym];
+          const hasHist = Array.isArray(hist) && hist.length > 0;
+          const livePx = snap?.latestTrade?.p ?? snap?.latestQuote?.ap ?? snap?.latestQuote?.bp ?? snap?.minuteBar?.c ?? snap?.dailyBar?.c;
+          const prevC = snap?.prevDailyBar?.c;
+
+          if (typeof prevC === 'number' && prevC > 0) {
+            state.prevClose[sym] = prevC;
+          }
+
+          if (hasHist || (typeof livePx === 'number' && livePx > 0) || (typeof prevC === 'number' && prevC > 0)) {
+            // Clear simulated bars on live connection instead of pushing live ticks onto simulated series
+            if (!state.isLiveSeeded[sym]) {
+              state.raw1m[sym] = [];
+              state.isLiveSeeded[sym] = true;
+            }
+
+            if (hasHist && state.raw1m[sym].length === 0) {
+              state.raw1m[sym] = hist.map(b => {
+                const meta = isoToETBarMeta(b.t);
+                return {
+                  day: meta.day,
+                  min: meta.min,
+                  timeLabel: meta.timeLabel,
+                  session: meta.session,
+                  open: +b.o.toFixed(2),
+                  high: +b.h.toFixed(2),
+                  low: +b.l.toFixed(2),
+                  close: +b.c.toFixed(2),
+                  volume: b.v || 0
+                };
+              });
+            }
+
+            // If /bars returned zero bars (e.g. low-volume ETF on IEX), seed baseline candle from live quote or prevDailyBar.c
+            if (state.raw1m[sym].length === 0) {
+              const seedPx = (typeof livePx === 'number' && livePx > 0) ? livePx : prevC;
+              const seedTs = snap?.latestTrade?.t || snap?.latestQuote?.t || snap?.minuteBar?.t || new Date().toISOString();
+              const meta = isoToETBarMeta(seedTs);
+              state.raw1m[sym] = [{
+                day: meta.day,
+                min: meta.min,
+                timeLabel: meta.timeLabel,
+                session: meta.session,
+                open: +seedPx.toFixed(2),
+                high: +seedPx.toFixed(2),
+                low: +seedPx.toFixed(2),
+                close: +seedPx.toFixed(2),
+                volume: snap?.minuteBar?.v || 0
+              }];
+            }
+
+            // Apply latest live quote/trade price to current bar (or append new 1m bar if minute advanced)
+            if (typeof livePx === 'number' && livePx > 0) {
+              const raw = state.raw1m[sym];
+              const last = raw[raw.length - 1];
+              const nowMeta = isoToETBarMeta(snap?.latestTrade?.t || new Date().toISOString());
+              if (nowMeta.day === last.day && nowMeta.min === last.min) {
+                last.close = +livePx.toFixed(2);
+                last.high = Math.max(last.high, last.close);
+                last.low = Math.min(last.low, last.close);
+              } else if (nowMeta.day !== last.day || nowMeta.min > last.min) {
+                raw.push({
+                  day: nowMeta.day,
+                  min: nowMeta.min,
+                  timeLabel: nowMeta.timeLabel,
+                  session: nowMeta.session,
+                  open: +livePx.toFixed(2),
+                  high: +livePx.toFixed(2),
+                  low: +livePx.toFixed(2),
+                  close: +livePx.toFixed(2),
+                  volume: snap?.minuteBar?.v || 0
+                });
+              }
+            }
             updated = true;
           }
         }
+
         if (updated) {
           badge.className = 'badge badge-live';
           badgeText.textContent = `Live: Alpaca (${feed.toUpperCase()})`;
@@ -1842,6 +1947,9 @@
     buildGridTiles();
     recomputeAll();
     applyLayoutMode();
+    if (state.provider !== 'sim' && state.apiKey) {
+      pollLiveApi();
+    }
   };
 })();
 </script>
